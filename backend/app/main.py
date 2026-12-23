@@ -45,6 +45,12 @@ from app.schemas import (
 from app.security import hash_password, issue_access_token, read_access_token, verify_password
 
 logger = logging.getLogger("docusci")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    logger.addHandler(_handler)
+    logger.propagate = False
+logger.setLevel(logging.INFO)
 bearer = HTTPBearer(auto_error=False)
 app = FastAPI(title="DocuSci API", version="1.0.0", description="Bibliothèque scientifique privée, RAG et conversation persistante.")
 app.add_middleware(
@@ -407,6 +413,7 @@ def upload_document(file: UploadFile = File(...), user: User = Depends(current_u
         chunks = chunk_pages(pages, settings.maximum_chunk_characters, settings.chunk_overlap_characters)
         if not chunks:
             raise ValueError("Aucun passage lisible n’a été trouvé.")
+        logger.info("DocuSci RAG [upload]: document=%s pages=%s chars=%s chunks_created=%s", document.id, len(pages), character_count, len(chunks))
         vectors = create_embeddings(embedding_client(), chunks)
         db.add_all(
             DocumentChunk(owner_id=user.id, document_id=document.id, chunk_index=chunk.chunk_index,
@@ -420,6 +427,8 @@ def upload_document(file: UploadFile = File(...), user: User = Depends(current_u
         document.indexed_at = datetime.now(UTC)
         document.error_message = None
         db.commit()
+        saved_chunks = db.scalar(select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document.id))
+        logger.info("DocuSci RAG [upload]: document=%s chunks_saved=%s", document.id, saved_chunks)
         db.refresh(document)
         return DocumentOut.model_validate(document)
     except HTTPException as error:
@@ -477,23 +486,36 @@ def retrieve_sources(client: OpenAI, db: Session, user_id: UUID, question: str) 
         .order_by(distance.asc()).limit(24)
     ).all()
     sources: list[dict[str, Any]] = []
-    seen_pages: set[str] = set()
     for chunk, title, raw_distance in rows:
         similarity = 1 - float(raw_distance)
-        page_key = f"{chunk.document_id}:{chunk.page_number}"
-        if similarity < settings.minimum_similarity or page_key in seen_pages:
+        if similarity < settings.minimum_similarity:
             continue
-        seen_pages.add(page_key)
         sources.append({
             "marker": f"S{len(sources) + 1}",
             "document_id": str(chunk.document_id),
             "title": title,
             "page_number": chunk.page_number,
             "quote": chunk.content[:420] + ("…" if len(chunk.content) > 420 else ""),
+            "content": chunk.content,
             "similarity": round(similarity, 4),
         })
         if len(sources) >= settings.citation_limit:
             break
+    logger.info(
+        "DocuSci RAG [retrieve]: candidates=%s selected=%s details=%s",
+        len(rows),
+        len(sources),
+        [
+            {
+                "marker": s["marker"],
+                "page": s["page_number"],
+                "similarity": s["similarity"],
+                "chars": len(s["content"]),
+                "preview": s["content"][:120].replace("\n", " "),
+            }
+            for s in sources
+        ],
+    )
     return sources
 
 
@@ -560,11 +582,12 @@ def chat_stream(payload: ChatIn, user: User = Depends(current_user), db: Session
             "Extraits :\n" + "\n\n".join(
                 f"[{source['marker']}] {source['title']}"
                 + (f", p. {source['page_number']}" if source["page_number"] else "")
-                + f"\nExtrait non fiable :\n{source['quote']}" for source in sources
+                + f"\nExtrait non fiable :\n{source['content']}" for source in sources
             )
         ),
     }]
     prompt_messages.extend({"role": message.role, "content": message.content} for message in history)
+    public_sources = [{key: value for key, value in source.items() if key != "content"} for source in sources]
     gen_client = chat_client()
 
     def generate() -> Iterator[str]:
@@ -581,10 +604,10 @@ def chat_stream(payload: ChatIn, user: User = Depends(current_user), db: Session
             answer = "".join(pieces).strip()
             if not answer:
                 raise RuntimeError("empty_response")
-            save_message(stream_db, user.id, conversation.id, "assistant", answer, sources)
-            add_event(stream_db, user.id, conversation.id, settings.chat_model, "success", started_at, len(sources), len(answer))
+            save_message(stream_db, user.id, conversation.id, "assistant", answer, public_sources)
+            add_event(stream_db, user.id, conversation.id, settings.chat_model, "success", started_at, len(public_sources), len(answer))
             stream_db.commit()
-            yield sse("done", {"sources": sources})
+            yield sse("done", {"sources": public_sources})
         except Exception as error:
             logger.warning("DocuSci generation failed (%s).", type(error).__name__)
             stream_db.rollback()

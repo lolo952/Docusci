@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     maximum_document_bytes: int = 25 * 1024 * 1024
     maximum_document_pages: int = 600
     maximum_document_characters: int = 1_500_000
-    maximum_chunk_characters: int = 3000
-    chunk_overlap_characters: int = 250
+    maximum_chunk_characters: int = 1000
+    chunk_overlap_characters: int = 150
     citation_limit: int = 6
     minimum_similarity: float = 0.2
     cors_allowed_origins: str = "http://localhost:8501"
